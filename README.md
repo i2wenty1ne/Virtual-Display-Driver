@@ -10,6 +10,8 @@
 # <img src="https://github.com/user-attachments/assets/22ff37ba-a8ea-4b65-b7b2-e7fcb09d858b" height="32" width="32"></img> Virtual Display Driver
 This project creates a _virtual monitor_ in Windows that functions just like a physical display. It is particularly useful for applications such as **streaming, virtual reality, screen recording,** and **headless servers—systems** that operate without a physical display attached. 
 
+Moonlight/Sunshine dynamic resolution control and `vddctl` usage are documented in [Dynamic Moonlight/Sunshine display modes](Virtual%20Display%20Driver%20(HDR)/docs/dynamic-modes.md).
+
 Unlike traditional monitors, this virtual display supports custom resolutions and refresh rates beyond hardware limitations—offering greater flexibility for advanced setups. You can also use custom EDIDs to simulate or emulate existing hardware displays.
 
 # Check out our other Software!

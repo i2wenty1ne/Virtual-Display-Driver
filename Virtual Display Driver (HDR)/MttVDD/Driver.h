@@ -16,10 +16,16 @@
 #include <vector>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <sstream>
+#include <unordered_map>
 
 #include "Trace.h"
+#include <DisplayMode.h>
+#include <DynamicModeCore.h>
+#include <VddProtocol.h>
 
 // Utility function declarations
 std::vector<std::string> split(std::string& input, char delimiter);
@@ -49,6 +55,24 @@ namespace Microsoft
 {
     namespace IndirectDisp
     {
+        struct MonitorState
+        {
+            std::uint32_t connectorIndex = 0;
+            IDDCX_MONITOR monitorHandle = nullptr;
+            GUID containerId = {};
+            std::vector<std::uint8_t> monitorDescription;
+            std::vector<vdd::DisplayMode> monitorModes;
+            std::vector<vdd::DisplayMode> targetModes;
+            std::size_t configuredModeCount = 0;
+            vdd::DisplayMode defaultMode = {};
+            std::optional<vdd::DisplayMode> currentRequestedMode;
+            std::optional<vdd::DisplayMode> currentCommittedMode;
+            bool connected = false;
+
+            mutable std::shared_mutex modesMutex;
+            std::mutex operationMutex;
+        };
+
         /// <summary>
         /// Manages the creation and lifetime of a Direct3D render device.
         /// </summary>
@@ -115,6 +139,26 @@ namespace Microsoft
 
             void CreateMonitor(unsigned int index);
 
+            NTSTATUS SetClientMode(
+                std::uint32_t monitorIndex,
+                const vdd::DisplayMode& requestedMode,
+                vdd::protocol::Response& response);
+            NTSTATUS RestoreDefaultMode(
+                std::uint32_t monitorIndex,
+                vdd::protocol::Response& response);
+            NTSTATUS ReloadConfiguration();
+            bool GetCurrentMode(
+                std::uint32_t monitorIndex,
+                vdd::protocol::Response& response) const;
+            bool GetSupportedModes(
+                std::uint32_t monitorIndex,
+                vdd::protocol::Response& response,
+                std::vector<vdd::DisplayMode>& modes) const;
+
+            MonitorState* FindMonitorState(IDDCX_MONITOR monitor) const;
+            MonitorState* FindMonitorStateByDescription(const IDDCX_MONITOR_DESCRIPTION& description) const;
+            void CommitMonitorMode(IDDCX_MONITOR monitor, const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& signalInfo);
+
             void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
             void UnassignSwapChain(IDDCX_MONITOR Monitor);
 
@@ -122,8 +166,9 @@ namespace Microsoft
 
             WDFDEVICE m_WdfDevice;
             IDDCX_ADAPTER m_Adapter;
-            IDDCX_MONITOR m_Monitor;
-            IDDCX_MONITOR m_Monitor2;
+
+            std::unordered_map<std::uint32_t, std::unique_ptr<MonitorState>> m_Monitors;
+            mutable std::shared_mutex m_MonitorsMutex;
 
             std::map<IDDCX_MONITOR, std::unique_ptr<SwapChainProcessor>> m_ProcessingThreads;
             std::mutex m_ProcessingThreadsMutex;
@@ -137,6 +182,15 @@ namespace Microsoft
             static std::mutex s_DeviceCacheMutex;
             static std::shared_ptr<Direct3DDevice> GetOrCreateDevice(LUID RenderAdapter);
             static void CleanupExpiredDevices();
+
+            NTSTATUS CreateMonitorObject(MonitorState& state);
+            NTSTATUS UpdateTargetModesInPlace(
+                MonitorState& state,
+                const std::vector<vdd::DisplayMode>& targetModes);
+            NTSTATUS RecreateMonitorWithAdditionalMode(
+                MonitorState& state,
+                const vdd::DisplayMode& requestedMode);
+            void StopProcessingForMonitor(IDDCX_MONITOR monitor);
         };
     }
 }

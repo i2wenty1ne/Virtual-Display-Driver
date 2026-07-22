@@ -35,10 +35,15 @@ Environment:
 #include <chrono>
 #include <iomanip>
 #include <cerrno>
+#include <cstring>
 #include <locale>
 #include <cwchar>
 #include <map>
 #include <set>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <thread>
 
 
 
@@ -50,7 +55,7 @@ Environment:
 #pragma comment(lib, "shlwapi.lib")
 
 HANDLE hPipeThread = NULL;
-bool g_Running = true;
+std::atomic_bool g_Running{ true };
 mutex g_Mutex;
 HANDLE g_pipeHandle = INVALID_HANDLE_VALUE;
 
@@ -88,7 +93,7 @@ struct
 	AdapterOption Adapter;
 } Options;
 vector<tuple<int, int, int, int>> monitorModes;
-vector< DISPLAYCONFIG_VIDEO_SIGNAL_INFO> s_KnownMonitorModes2;
+std::shared_mutex g_ConfigModesMutex;
 UINT numVirtualDisplays;
 wstring gpuname;
 wstring confpath = L"C:\\VirtualDisplayDriver";
@@ -102,24 +107,77 @@ bool preventManufacturerSpoof = false;
 bool edidCeaOverride = false;
 bool sendLogsThroughPipe = true;
 
-constexpr DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn, UINT32 rd);
+DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn, UINT32 rd);
+void CreateTargetMode(IDDCX_TARGET_MODE& Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
+void CreateTargetMode2(IDDCX_TARGET_MODE2& Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 
 namespace
 {
-	void RebuildKnownMonitorModesCache()
+	std::vector<std::tuple<int, int, int, int>> LegacyConfiguredModesSnapshot()
 	{
-		s_KnownMonitorModes2.clear();
-		s_KnownMonitorModes2.reserve(monitorModes.size());
+		std::shared_lock<std::shared_mutex> lock(g_ConfigModesMutex);
+		return monitorModes;
+	}
 
-		for (const auto& mode : monitorModes)
+	void ReplaceConfiguredModes(std::vector<std::tuple<int, int, int, int>> modes)
+	{
+		std::unique_lock<std::shared_mutex> lock(g_ConfigModesMutex);
+		monitorModes = std::move(modes);
+	}
+
+	std::vector<vdd::DisplayMode> ConfiguredModesSnapshot()
+	{
+		const auto configuredModes = LegacyConfiguredModesSnapshot();
+		std::vector<vdd::DisplayMode> result;
+		result.reserve(configuredModes.size() + 1);
+		for (const auto& mode : configuredModes)
 		{
-			s_KnownMonitorModes2.push_back(
-				dispinfo(
-					std::get<0>(mode),
-					std::get<1>(mode),
-					std::get<2>(mode),
-					std::get<3>(mode)));
+			vdd::DisplayMode converted{
+				static_cast<std::uint32_t>(std::max(0, std::get<0>(mode))),
+				static_cast<std::uint32_t>(std::max(0, std::get<1>(mode))),
+				static_cast<std::uint32_t>(std::max(0, std::get<2>(mode))),
+				static_cast<std::uint32_t>(std::max(0, std::get<3>(mode))) };
+			if (vdd::ValidateDisplayMode(converted) == vdd::DisplayModeValidation::Ok)
+			{
+				vdd::AppendUniqueMode(result, converted);
+			}
 		}
+		vdd::AppendUniqueMode(result, vdd::DisplayMode{ 1920, 1080, 60, 1 });
+		return result;
+	}
+
+	GUID StableContainerId(std::uint32_t connectorIndex) noexcept
+	{
+		// A private, deterministic namespace. The connector index is mixed into
+		// several fields so each logical connector keeps the same identity across
+		// driver restarts and monitor recreation.
+		GUID value{ 0x9a1d14c8U ^ connectorIndex, 0x84d3, 0x5b21,
+			{ 0x9e, 0x6a, 0x43, 0x56, 0x91, 0xa0, 0x00, 0x00 } };
+		value.Data4[6] = static_cast<unsigned char>((connectorIndex >> 8) & 0xffU);
+		value.Data4[7] = static_cast<unsigned char>(connectorIndex & 0xffU);
+		return value;
+	}
+
+	std::vector<std::uint8_t> MonitorDescriptionForConnector(
+		const std::vector<std::uint8_t>& baseDescription,
+		std::uint32_t connectorIndex)
+	{
+		auto description = baseDescription;
+		if (description.size() >= 128)
+		{
+			// EDID bytes 12..15 are the serial number. Making that value stable and
+			// connector-specific lets ParseMonitorDescription2 resolve per-monitor
+			// state even though that callback has no IDDCX_MONITOR parameter.
+			const std::uint32_t serial = 0x56444400U | (connectorIndex & 0xffU);
+			description[12] = static_cast<std::uint8_t>(serial & 0xffU);
+			description[13] = static_cast<std::uint8_t>((serial >> 8) & 0xffU);
+			description[14] = static_cast<std::uint8_t>((serial >> 16) & 0xffU);
+			description[15] = static_cast<std::uint8_t>((serial >> 24) & 0xffU);
+			std::uint32_t sum = 0;
+			for (std::size_t index = 0; index < 127; ++index) sum += description[index];
+			description[127] = static_cast<std::uint8_t>((256U - (sum & 0xffU)) & 0xffU);
+		}
+		return description;
 	}
 }
 
@@ -303,6 +361,51 @@ vector<unsigned char> Microsoft::IndirectDisp::IndirectDeviceContext::s_KnownMon
 
 std::map<LUID, std::shared_ptr<Direct3DDevice>, Microsoft::IndirectDisp::LuidComparator> Microsoft::IndirectDisp::IndirectDeviceContext::s_DeviceCache;
 std::mutex Microsoft::IndirectDisp::IndirectDeviceContext::s_DeviceCacheMutex;
+
+namespace
+{
+	class DriverRuntime
+	{
+	public:
+		void Register(IndirectDeviceContext* context)
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_context = context;
+		}
+
+		void Unregister(IndirectDeviceContext* context)
+		{
+			std::unique_lock<std::mutex> lock(m_mutex);
+			if (m_context == context) m_context = nullptr;
+			m_idle.wait(lock, [this] { return m_activeCalls == 0; });
+		}
+
+		NTSTATUS Invoke(const std::function<NTSTATUS(IndirectDeviceContext&)>& operation)
+		{
+			IndirectDeviceContext* context = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				if (!m_context) return STATUS_DEVICE_NOT_READY;
+				context = m_context;
+				++m_activeCalls;
+			}
+			const NTSTATUS status = operation(*context);
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				if (--m_activeCalls == 0) m_idle.notify_all();
+			}
+			return status;
+		}
+
+	private:
+		std::mutex m_mutex;
+		std::condition_variable m_idle;
+		IndirectDeviceContext* m_context = nullptr;
+		std::size_t m_activeCalls = 0;
+	};
+
+	DriverRuntime g_DriverRuntime;
+}
 
 struct IndirectDeviceContextWrapper
 {
@@ -1329,7 +1432,7 @@ bool ApplyEdidProfile(const EdidProfileData& profile) {
 	// === ENHANCED MODE MANAGEMENT ===
 	if (autoResolutionsEnabled) {
 		// Store original manual modes
-		vector<tuple<int, int, int, int>> originalModes = monitorModes;
+		vector<tuple<int, int, int, int>> originalModes = LegacyConfiguredModesSnapshot();
 		
 		// Generate optimized modes from EDID
 		vector<tuple<int, int, int, int>> edidModes = GenerateModesFromEdid(profile);
@@ -1345,8 +1448,7 @@ bool ApplyEdidProfile(const EdidProfileData& profile) {
 		
 		// Validate the final mode list
 		if (ValidateModeList(finalModes)) {
-			monitorModes = finalModes;
-			RebuildKnownMonitorModesCache();
+			ReplaceConfiguredModes(finalModes);
 			
 			stringstream ss;
 			ss << "Enhanced mode management completed:\n"
@@ -2051,17 +2153,203 @@ void logAvailableGPUs() {
 
 
 void ReloadDriver(HANDLE hPipe) {
-	auto* pContext = WdfObjectGet_IndirectDeviceContextWrapper(hPipe);
-	if (pContext && pContext->pContext) {
-		pContext->pContext->InitAdapter();
-		vddlog("i", "Adapter reinitialized");
+	UNREFERENCED_PARAMETER(hPipe);
+	const NTSTATUS status = g_DriverRuntime.Invoke([](IndirectDeviceContext& context)
+		{
+			return context.ReloadConfiguration();
+		});
+	stringstream message;
+	message << "Monitor configuration reload result: " << status;
+	vddlog(NT_SUCCESS(status) ? "i" : "e", message.str().c_str());
+}
+
+namespace
+{
+	bool ReadExact(HANDLE pipe, void* destination, DWORD byteCount)
+	{
+		auto* output = static_cast<std::uint8_t*>(destination);
+		DWORD totalRead = 0;
+		while (totalRead < byteCount)
+		{
+			DWORD bytesRead = 0;
+			const BOOL result = ReadFile(pipe, output + totalRead, byteCount - totalRead, &bytesRead, nullptr);
+			if (!result && GetLastError() != ERROR_MORE_DATA) return false;
+			if (bytesRead == 0) return false;
+			totalRead += bytesRead;
+		}
+		return true;
+	}
+
+	bool WriteExact(HANDLE pipe, const void* source, DWORD byteCount)
+	{
+		const auto* input = static_cast<const std::uint8_t*>(source);
+		DWORD totalWritten = 0;
+		while (totalWritten < byteCount)
+		{
+			DWORD bytesWritten = 0;
+			if (!WriteFile(pipe, input + totalWritten, byteCount - totalWritten, &bytesWritten, nullptr) || bytesWritten == 0)
+			{
+				return false;
+			}
+			totalWritten += bytesWritten;
+		}
+		return true;
+	}
+
+	bool WriteProtocolResponse(
+		HANDLE pipe,
+		const vdd::protocol::MessageHeader& requestHeader,
+		const void* payload,
+		std::uint32_t payloadSize)
+	{
+		const vdd::protocol::MessageHeader responseHeader{
+			vdd::protocol::kMagic,
+			vdd::protocol::kVersion,
+			requestHeader.command,
+			payloadSize,
+			requestHeader.requestId };
+		return WriteExact(pipe, &responseHeader, sizeof(responseHeader)) &&
+			(payloadSize == 0 || WriteExact(pipe, payload, payloadSize));
+	}
+
+	void HandleBinaryClient(HANDLE pipe)
+	{
+		vdd::protocol::MessageHeader header = {};
+		if (!ReadExact(pipe, &header, sizeof(header))) return;
+
+		vdd::protocol::Response response = {};
+		if (header.magic != vdd::protocol::kMagic)
+		{
+			response.status = vdd::protocol::Status::InvalidRequest;
+			WriteProtocolResponse(pipe, header, &response, sizeof(response));
+			return;
+		}
+		if (header.version != vdd::protocol::kVersion)
+		{
+			response.status = vdd::protocol::Status::UnsupportedVersion;
+			WriteProtocolResponse(pipe, header, &response, sizeof(response));
+			return;
+		}
+		if (header.payloadSize > vdd::protocol::kMaximumPayloadSize)
+		{
+			response.status = vdd::protocol::Status::InvalidRequest;
+			WriteProtocolResponse(pipe, header, &response, sizeof(response));
+			return;
+		}
+
+		std::vector<std::uint8_t> payload(header.payloadSize);
+		if (!payload.empty() && !ReadExact(pipe, payload.data(), static_cast<DWORD>(payload.size())))
+		{
+			response.status = vdd::protocol::Status::InvalidRequest;
+			WriteProtocolResponse(pipe, header, &response, sizeof(response));
+			return;
+		}
+
+		const auto command = static_cast<vdd::protocol::Command>(header.command);
+		NTSTATUS nativeStatus = STATUS_SUCCESS;
+		std::vector<vdd::DisplayMode> supportedModes;
+		switch (command)
+		{
+		case vdd::protocol::Command::SetClientMode:
+			if (payload.size() != sizeof(vdd::protocol::SetClientModeRequest))
+			{
+				response.status = vdd::protocol::Status::InvalidRequest;
+				break;
+			}
+			else
+			{
+				vdd::protocol::SetClientModeRequest request = {};
+				std::memcpy(&request, payload.data(), sizeof(request));
+				const vdd::DisplayMode mode{ request.mode.width, request.mode.height,
+					request.mode.refreshNumerator, request.mode.refreshDenominator };
+				vddlog("i", ("SET_CLIENT_MODE request received: " + mode.ToString()).c_str());
+				nativeStatus = g_DriverRuntime.Invoke([&](IndirectDeviceContext& context)
+					{
+						return context.SetClientMode(request.monitorIndex, mode, response);
+					});
+			}
+			break;
+
+		case vdd::protocol::Command::RestoreDefaultMode:
+		case vdd::protocol::Command::GetCurrentMode:
+		case vdd::protocol::Command::GetSupportedModes:
+			if (payload.size() != sizeof(vdd::protocol::MonitorRequest))
+			{
+				response.status = vdd::protocol::Status::InvalidRequest;
+				break;
+			}
+			else
+			{
+				vdd::protocol::MonitorRequest request = {};
+				std::memcpy(&request, payload.data(), sizeof(request));
+				nativeStatus = g_DriverRuntime.Invoke([&](IndirectDeviceContext& context)
+					{
+						if (command == vdd::protocol::Command::RestoreDefaultMode)
+							return context.RestoreDefaultMode(request.monitorIndex, response);
+						if (command == vdd::protocol::Command::GetCurrentMode)
+							return context.GetCurrentMode(request.monitorIndex, response)
+								? STATUS_SUCCESS : STATUS_NOT_FOUND;
+						return context.GetSupportedModes(request.monitorIndex, response, supportedModes)
+							? STATUS_SUCCESS : STATUS_NOT_FOUND;
+					});
+				if (nativeStatus == STATUS_NOT_FOUND)
+				{
+					response.status = vdd::protocol::Status::MonitorNotFound;
+				}
+			}
+			break;
+
+		case vdd::protocol::Command::Ping:
+			if (!payload.empty()) response.status = vdd::protocol::Status::InvalidRequest;
+			else response.status = vdd::protocol::Status::Ok;
+			break;
+
+		default:
+			response.status = vdd::protocol::Status::InvalidRequest;
+			break;
+		}
+
+		response.nativeStatus = nativeStatus;
+		if (command == vdd::protocol::Command::GetSupportedModes &&
+			response.status == vdd::protocol::Status::Ok)
+		{
+			vdd::protocol::SupportedModesPayload modesHeader{ response,
+				static_cast<std::uint32_t>(supportedModes.size()) };
+			std::vector<std::uint8_t> output(sizeof(modesHeader) +
+				supportedModes.size() * sizeof(vdd::protocol::WireDisplayMode));
+			std::memcpy(output.data(), &modesHeader, sizeof(modesHeader));
+			auto* wireModes = reinterpret_cast<vdd::protocol::WireDisplayMode*>(
+				output.data() + sizeof(modesHeader));
+			for (std::size_t index = 0; index < supportedModes.size(); ++index)
+			{
+				const auto mode = supportedModes[index].Normalized();
+				wireModes[index] = { mode.width, mode.height,
+					mode.refreshNumerator, mode.refreshDenominator };
+			}
+			WriteProtocolResponse(pipe, header, output.data(), static_cast<std::uint32_t>(output.size()));
+		}
+		else
+		{
+			WriteProtocolResponse(pipe, header, &response, sizeof(response));
+		}
 	}
 }
 
 
 void HandleClient(HANDLE hPipe) {
+	std::uint32_t magic = 0;
+	DWORD bytesPeeked = 0;
+	if (PeekNamedPipe(hPipe, &magic, sizeof(magic), &bytesPeeked, nullptr, nullptr) &&
+		bytesPeeked == sizeof(magic) && magic == vdd::protocol::kMagic)
+	{
+		HandleBinaryClient(hPipe);
+		DisconnectNamedPipe(hPipe);
+		CloseHandle(hPipe);
+		return;
+	}
+
 	g_pipeHandle = hPipe;
-	vddlog("p", "Client Handling Enabled");
+	vddlog("p", "Legacy client handling enabled");
 	wchar_t buffer[128];
 	DWORD bytesRead;
 	BOOL result = ReadFile(hPipe, buffer, sizeof(buffer) - sizeof(wchar_t), &bytesRead, NULL);
@@ -2276,8 +2564,10 @@ DWORD WINAPI NamedPipeServer(LPVOID lpParam) {
 	SECURITY_ATTRIBUTES sa;
 	sa.nLength = sizeof(SECURITY_ATTRIBUTES);
 	sa.bInheritHandle = FALSE;
-	const wchar_t* sddl = L"D:(A;;GA;;;WD)";
-	vddlog("d", "Starting pipe with parameters: D:(A;;GA;;;WD)");
+	// Full access is limited to SYSTEM and administrators. Interactive users
+	// receive only read/write access required by Sunshine's prep command.
+	const wchar_t* sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+	vddlog("d", "Starting pipe for SYSTEM, Administrators and Interactive Users");
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
 		sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL)) {
 		DWORD ErrorCode = GetLastError();
@@ -2292,8 +2582,8 @@ DWORD WINAPI NamedPipeServer(LPVOID lpParam) {
 			PIPE_ACCESS_DUPLEX,
 			PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
 			PIPE_UNLIMITED_INSTANCES,
-			512, 512,
-			0,
+			64 * 1024, 64 * 1024,
+			10 * 1000,
 			&sa);
 
 		if (hPipe == INVALID_HANDLE_VALUE) {
@@ -2347,7 +2637,10 @@ void StopNamedPipeServer() {
 			NULL);
 
 		if (hPipe != INVALID_HANDLE_VALUE) {
-			DisconnectNamedPipe(hPipe);
+			DWORD bytesWritten = 0;
+			const wchar_t wakeCommand[] = L"PING";
+			WriteFile(hPipe, wakeCommand, sizeof(wakeCommand), &bytesWritten, nullptr);
+			FlushFileBuffers(hPipe);
 			CloseHandle(hPipe);
 		}
 
@@ -2685,8 +2978,7 @@ void loadSettings() {
 
 		numVirtualDisplays = monitorcount;
 		gpuname = gpuFriendlyName;
-		monitorModes = res;
-		RebuildKnownMonitorModesCache();
+		ReplaceConfiguredModes(res);
 		
 		// === APPLY EDID INTEGRATION ===
 		if (edidIntegrationEnabled && autoConfigureFromEdid) {
@@ -2727,8 +3019,7 @@ void loadSettings() {
         }
 
         vddlog("i", "Using option.txt");
-        monitorModes = res;
-        RebuildKnownMonitorModesCache();
+        ReplaceConfiguredModes(res);
         for (const auto& mode : res) {
             int width, height, vsync_num, vsync_den;
             tie(width, height, vsync_num, vsync_den) = mode;
@@ -2802,8 +3093,7 @@ void loadSettings() {
 		vddlog("d", ss.str().c_str());
 	}
 
-	monitorModes = res;
-	RebuildKnownMonitorModesCache();
+	ReplaceConfiguredModes(res);
 	return;
 
 }
@@ -3448,17 +3738,19 @@ void SwapChainProcessor::RunCore()
 const UINT64 MHZ = 1000000;
 const UINT64 KHZ = 1000;
 
-constexpr DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn, UINT32 rd) {
-	const UINT32 clock_rate = rn * (v + 4) * (v + 4) / rd + 1000;
-	return {
-	  clock_rate,                                      // pixel clock rate [Hz]
-	{ clock_rate, v + 4 },                         // fractional horizontal refresh rate [Hz]
-	{ clock_rate, (v + 4) * (v + 4) },          // fractional vertical refresh rate [Hz]
-	{ h, v },                                    // (horizontal, vertical) active pixel resolution
-	{ h + 4, v + 4 },                         // (horizontal, vertical) total pixel resolution
-	{ { 255, 0 }},                                   // video standard and vsync divider
-	DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
-	};
+DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn, UINT32 rd) {
+	DISPLAYCONFIG_VIDEO_SIGNAL_INFO result = {};
+	result.pixelRate = rd == 0 ? 0 : static_cast<UINT64>(rn) * h * v / rd;
+	result.hSyncFreq.Numerator = rn * v;
+	result.hSyncFreq.Denominator = rd;
+	result.vSyncFreq.Numerator = rn;
+	result.vSyncFreq.Denominator = rd;
+	result.activeSize.cx = result.totalSize.cx = h;
+	result.activeSize.cy = result.totalSize.cy = v;
+	result.AdditionalSignalInfo.videoStandard = 255;
+	result.AdditionalSignalInfo.vSyncFreqDivider = 1;
+	result.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+	return result;
 }
 
 vector<BYTE> hardcodedEdid =
@@ -3652,10 +3944,9 @@ void IndirectDeviceContext::CleanupExpiredDevices()
 
 IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) :
 	m_WdfDevice(WdfDevice),
-	m_Adapter(nullptr),
-	m_Monitor(nullptr),
-	m_Monitor2(nullptr)
+	m_Adapter(nullptr)
 {
+	g_DriverRuntime.Register(this);
 	// Initialize Phase 5: Final Integration and Testing
 	NTSTATUS initStatus = InitializePhase5Integration();
 	if (!NT_SUCCESS(initStatus)) {
@@ -3665,6 +3956,7 @@ IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) :
 
 IndirectDeviceContext::~IndirectDeviceContext()
 {
+	g_DriverRuntime.Unregister(this);
 	stringstream logStream;
 	std::map<IDDCX_MONITOR, std::unique_ptr<SwapChainProcessor>> processingThreads;
 
@@ -3781,96 +4073,525 @@ void IndirectDeviceContext::FinishInit()
 	}
 }
 
-void IndirectDeviceContext::CreateMonitor(unsigned int index) {
-	wstring logMessage = L"Creating Monitor: " + to_wstring(index + 1);
-	string narrowLogMessage = WStringToString(logMessage);
-	vddlog("i", narrowLogMessage.c_str());
+void IndirectDeviceContext::CreateMonitor(unsigned int index)
+{
+	auto state = std::make_unique<MonitorState>();
+	state->connectorIndex = index;
+	state->containerId = StableContainerId(index);
+	state->monitorDescription = MonitorDescriptionForConnector(s_KnownMonitorEdid, index);
+	state->monitorModes = ConfiguredModesSnapshot();
+	state->configuredModeCount = state->monitorModes.size();
+	state->defaultMode = state->monitorModes.empty()
+		? vdd::DisplayMode{ 1920, 1080, 60, 1 }
+		: state->monitorModes.front();
+	state->targetModes = state->monitorModes;
 
-	// ==============================
-	// TODO: In a real driver, the EDID should be retrieved dynamically from a connected physical monitor. The EDID
-	// provided here is purely for demonstration, as it describes only 640x480 @ 60 Hz and 800x600 @ 60 Hz. Monitor
-	// manufacturers are required to correctly fill in physical monitor attributes in order to allow the OS to optimize
-	// settings like viewing distance and scale factor. Manufacturers should also use a unique serial number every
-	// single device to ensure the OS can tell the monitors apart.
-	// ==============================
-
-	WDF_OBJECT_ATTRIBUTES Attr;
-	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IndirectDeviceContextWrapper);
-
-	IDDCX_MONITOR_INFO MonitorInfo = {};
-	MonitorInfo.Size = sizeof(MonitorInfo);
-	MonitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
-	MonitorInfo.ConnectorIndex = index;
-	MonitorInfo.MonitorDescription.Size = sizeof(MonitorInfo.MonitorDescription);
-	MonitorInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-	//MonitorInfo.MonitorDescription.DataSize = sizeof(s_KnownMonitorEdid);        can no longer use size of as converted to vector
-	if (s_KnownMonitorEdid.size() > UINT_MAX)
+	MonitorState* statePointer = state.get();
 	{
-		vddlog("e", "Edid size passes UINT_Max, escape to prevent loading borked display");
-	}
-	else
-	{
-		MonitorInfo.MonitorDescription.DataSize = static_cast<UINT>(s_KnownMonitorEdid.size());
-	}
-	//MonitorInfo.MonitorDescription.pData = const_cast<BYTE*>(s_KnownMonitorEdid);
-	// Changed from using const_cast to data() to safely access the EDID data.
-	// This improves type safety and code readability, as it eliminates the need for casting 
-	// and ensures we are directly working with the underlying container of known monitor EDID data.
-	MonitorInfo.MonitorDescription.pData = IndirectDeviceContext::s_KnownMonitorEdid.data();
-
-
-
-
-
-
-	// ==============================
-	// TODO: The monitor's container ID should be distinct from "this" device's container ID if the monitor is not
-	// permanently attached to the display adapter device object. The container ID is typically made unique for each
-	// monitor and can be used to associate the monitor with other devices, like audio or input devices. In this
-	// sample we generate a random container ID GUID, but it's best practice to choose a stable container ID for a
-	// unique monitor or to use "this" device's container ID for a permanent/integrated monitor.
-	// ==============================
-
-	// Create a container ID
-	CoCreateGuid(&MonitorInfo.MonitorContainerId);
-	vddlog("d", "Created container ID");
-
-	IDARG_IN_MONITORCREATE MonitorCreate = {};
-	MonitorCreate.ObjectAttributes = &Attr;
-	MonitorCreate.pMonitorInfo = &MonitorInfo;
-
-	// Create a monitor object with the specified monitor descriptor
-	IDARG_OUT_MONITORCREATE MonitorCreateOut;
-	NTSTATUS Status = IddCxMonitorCreate(m_Adapter, &MonitorCreate, &MonitorCreateOut);
-	if (NT_SUCCESS(Status))
-	{
-		vddlog("d", "Monitor created successfully.");
-		m_Monitor = MonitorCreateOut.MonitorObject;
-
-		// Associate the monitor with this device context
-		auto* pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorCreateOut.MonitorObject);
-		pContext->pContext = this;
-
-		// Tell the OS that the monitor has been plugged in
-		IDARG_OUT_MONITORARRIVAL ArrivalOut;
-		Status = IddCxMonitorArrival(m_Monitor, &ArrivalOut);
-		if (NT_SUCCESS(Status))
+		std::unique_lock<std::shared_mutex> lock(m_MonitorsMutex);
+		const auto existing = m_Monitors.find(index);
+		if (existing != m_Monitors.end())
 		{
-			vddlog("d", "Monitor arrival successfully reported.");
+			vddlog("w", "CreateMonitor ignored because the connector already has state");
+			return;
+		}
+		m_Monitors.emplace(index, std::move(state));
+	}
+
+	const NTSTATUS status = CreateMonitorObject(*statePointer);
+	if (!NT_SUCCESS(status))
+	{
+		stringstream message;
+		message << "Failed to create monitor " << index << ". Status: " << status;
+		vddlog("e", message.str().c_str());
+	}
+}
+
+NTSTATUS IndirectDeviceContext::CreateMonitorObject(MonitorState& state)
+{
+	std::vector<std::uint8_t> description;
+	GUID containerId = {};
+	std::uint32_t connectorIndex = 0;
+	{
+		std::shared_lock<std::shared_mutex> lock(state.modesMutex);
+		description = state.monitorDescription;
+		containerId = state.containerId;
+		connectorIndex = state.connectorIndex;
+	}
+
+	if (description.empty() || description.size() > UINT_MAX)
+	{
+		vddlog("e", "Monitor description is empty or too large");
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	WDF_OBJECT_ATTRIBUTES attributes;
+	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, IndirectDeviceContextWrapper);
+
+	IDDCX_MONITOR_INFO monitorInfo = {};
+	monitorInfo.Size = sizeof(monitorInfo);
+	monitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+	monitorInfo.ConnectorIndex = connectorIndex;
+	monitorInfo.MonitorContainerId = containerId;
+	monitorInfo.MonitorDescription.Size = sizeof(monitorInfo.MonitorDescription);
+	monitorInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+	monitorInfo.MonitorDescription.DataSize = static_cast<UINT>(description.size());
+	monitorInfo.MonitorDescription.pData = description.data();
+
+	IDARG_IN_MONITORCREATE createArgs = {};
+	createArgs.ObjectAttributes = &attributes;
+	createArgs.pMonitorInfo = &monitorInfo;
+	IDARG_OUT_MONITORCREATE createResult = {};
+
+	NTSTATUS status = IddCxMonitorCreate(m_Adapter, &createArgs, &createResult);
+	if (!NT_SUCCESS(status))
+	{
+		return status;
+	}
+
+	auto* context = WdfObjectGet_IndirectDeviceContextWrapper(createResult.MonitorObject);
+	context->pContext = this;
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.monitorHandle = createResult.MonitorObject;
+		state.connected = false;
+	}
+
+	IDARG_OUT_MONITORARRIVAL arrivalResult = {};
+	status = IddCxMonitorArrival(createResult.MonitorObject, &arrivalResult);
+	if (!NT_SUCCESS(status))
+	{
+		IddCxMonitorDeparture(createResult.MonitorObject);
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.monitorHandle = nullptr;
+		return status;
+	}
+
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.connected = true;
+	}
+	stringstream message;
+	message << "new monitor arrived: connector=" << connectorIndex
+		<< ", handle=" << createResult.MonitorObject;
+	vddlog("i", message.str().c_str());
+	return STATUS_SUCCESS;
+}
+
+MonitorState* IndirectDeviceContext::FindMonitorState(IDDCX_MONITOR monitor) const
+{
+	std::shared_lock<std::shared_mutex> monitorsLock(m_MonitorsMutex);
+	for (const auto& entry : m_Monitors)
+	{
+		std::shared_lock<std::shared_mutex> stateLock(entry.second->modesMutex);
+		if (entry.second->monitorHandle == monitor) return entry.second.get();
+	}
+	return nullptr;
+}
+
+MonitorState* IndirectDeviceContext::FindMonitorStateByDescription(
+	const IDDCX_MONITOR_DESCRIPTION& description) const
+{
+	if (description.pData == nullptr || description.DataSize == 0) return nullptr;
+	std::shared_lock<std::shared_mutex> monitorsLock(m_MonitorsMutex);
+	for (const auto& entry : m_Monitors)
+	{
+		std::shared_lock<std::shared_mutex> stateLock(entry.second->modesMutex);
+		const auto& candidate = entry.second->monitorDescription;
+		if (candidate.size() == description.DataSize &&
+			std::equal(candidate.begin(), candidate.end(), description.pData))
+		{
+			return entry.second.get();
+		}
+	}
+	return nullptr;
+}
+
+void IndirectDeviceContext::StopProcessingForMonitor(IDDCX_MONITOR monitor)
+{
+	std::unique_ptr<SwapChainProcessor> processor;
+	{
+		std::lock_guard<std::mutex> lock(m_ProcessingThreadsMutex);
+		const auto iterator = m_ProcessingThreads.find(monitor);
+		if (iterator != m_ProcessingThreads.end())
+		{
+			processor = std::move(iterator->second);
+			m_ProcessingThreads.erase(iterator);
+		}
+	}
+}
+
+NTSTATUS IndirectDeviceContext::UpdateTargetModesInPlace(
+	MonitorState& state,
+	const std::vector<vdd::DisplayMode>& targetModes)
+{
+	IDDCX_MONITOR monitor = nullptr;
+	{
+		std::shared_lock<std::shared_mutex> lock(state.modesMutex);
+		monitor = state.monitorHandle;
+	}
+	if (monitor == nullptr) return STATUS_DEVICE_NOT_READY;
+	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2)) return STATUS_NOT_SUPPORTED;
+
+	std::vector<IDDCX_TARGET_MODE2> iddcxModes(targetModes.size());
+	for (std::size_t index = 0; index < targetModes.size(); ++index)
+	{
+		const auto mode = targetModes[index].Normalized();
+		CreateTargetMode2(iddcxModes[index], mode.width, mode.height,
+			mode.refreshNumerator, mode.refreshDenominator);
+	}
+	IDARG_IN_UPDATEMODES2 updateArgs = {};
+	updateArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+	updateArgs.TargetModeCount = static_cast<UINT>(iddcxModes.size());
+	updateArgs.pTargetModes = iddcxModes.data();
+
+	stringstream message;
+	message << "IddCxMonitorUpdateModes2 called: connector=" << state.connectorIndex
+		<< ", handle=" << monitor << ", modeCount=" << iddcxModes.size();
+	vddlog("i", message.str().c_str());
+	const NTSTATUS status = IddCxMonitorUpdateModes2(monitor, &updateArgs);
+	message.str("");
+	message << "IddCxMonitorUpdateModes2 result: " << status;
+	vddlog(NT_SUCCESS(status) ? "i" : "e", message.str().c_str());
+	return status;
+}
+
+NTSTATUS IndirectDeviceContext::RecreateMonitorWithAdditionalMode(
+	MonitorState& state,
+	const vdd::DisplayMode& requestedMode)
+{
+	std::vector<vdd::DisplayMode> oldMonitorModes;
+	std::vector<vdd::DisplayMode> oldTargetModes;
+	std::optional<vdd::DisplayMode> oldRequestedMode;
+	IDDCX_MONITOR oldMonitor = nullptr;
+	{
+		std::shared_lock<std::shared_mutex> lock(state.modesMutex);
+		oldMonitorModes = state.monitorModes;
+		oldTargetModes = state.targetModes;
+		oldRequestedMode = state.currentRequestedMode;
+		oldMonitor = state.monitorHandle;
+	}
+	if (oldMonitor == nullptr) return STATUS_DEVICE_NOT_READY;
+
+	const vdd::DisplayMode fallback{ 1920, 1080, 60, 1 };
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		vdd::AddRuntimeMode(state.monitorModes, state.configuredModeCount, fallback, requestedMode);
+		state.targetModes.clear();
+		vdd::AppendUniqueMode(state.targetModes, requestedMode);
+		vdd::AppendUniqueMode(state.targetModes, fallback);
+		state.currentRequestedMode = requestedMode.Normalized();
+	}
+
+	vddlog("i", "monitor recreation started");
+	StopProcessingForMonitor(oldMonitor);
+	NTSTATUS status = IddCxMonitorDeparture(oldMonitor);
+	if (!NT_SUCCESS(status))
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.monitorModes = std::move(oldMonitorModes);
+		state.targetModes = std::move(oldTargetModes);
+		state.currentRequestedMode = oldRequestedMode;
+		return status;
+	}
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.monitorHandle = nullptr;
+		state.connected = false;
+	}
+	vddlog("i", "old monitor handle removed");
+
+	status = CreateMonitorObject(state);
+	if (NT_SUCCESS(status)) return status;
+
+	const NTSTATUS originalFailure = status;
+	vddlog("e", "monitor recreation failed; attempting rollback");
+	{
+		std::unique_lock<std::shared_mutex> lock(state.modesMutex);
+		state.monitorModes = std::move(oldMonitorModes);
+		state.targetModes = std::move(oldTargetModes);
+		state.currentRequestedMode = oldRequestedMode;
+	}
+	const NTSTATUS rollbackStatus = CreateMonitorObject(state);
+	if (!NT_SUCCESS(rollbackStatus))
+	{
+		vddlog("e", "CRITICAL: monitor rollback failed; connector is disconnected");
+	}
+	return originalFailure;
+}
+
+namespace
+{
+	void FillProtocolIdentity(const MonitorState& state, vdd::protocol::Response& response)
+	{
+		static_assert(sizeof(GUID) == sizeof(response.containerId), "GUID wire size mismatch");
+		std::memcpy(response.containerId, &state.containerId, sizeof(GUID));
+	}
+}
+
+NTSTATUS IndirectDeviceContext::SetClientMode(
+	std::uint32_t monitorIndex,
+	const vdd::DisplayMode& requestedMode,
+	vdd::protocol::Response& response)
+{
+	response = {};
+	response.monitorIndex = monitorIndex;
+	response.mode = { requestedMode.width, requestedMode.height,
+		requestedMode.refreshNumerator, requestedMode.refreshDenominator };
+
+	MonitorState* state = nullptr;
+	{
+		std::shared_lock<std::shared_mutex> lock(m_MonitorsMutex);
+		const auto iterator = m_Monitors.find(monitorIndex);
+		if (iterator != m_Monitors.end()) state = iterator->second.get();
+	}
+	if (!state)
+	{
+		response.status = vdd::protocol::Status::MonitorNotFound;
+		return STATUS_NOT_FOUND;
+	}
+	FillProtocolIdentity(*state, response);
+
+	const auto validation = vdd::ValidateDisplayMode(requestedMode);
+	if (validation != vdd::DisplayModeValidation::Ok)
+	{
+		vddlog("e", vdd::DisplayModeValidationMessage(validation));
+		response.status = vdd::protocol::Status::InvalidMode;
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	std::lock_guard<std::mutex> operationLock(state->operationMutex);
+	std::vector<vdd::DisplayMode> monitorModesSnapshot;
+	std::optional<vdd::DisplayMode> currentMode;
+	{
+		std::shared_lock<std::shared_mutex> lock(state->modesMutex);
+		monitorModesSnapshot = state->monitorModes;
+		currentMode = state->currentCommittedMode;
+	}
+	const auto decision = vdd::DecideModeChange(
+		true, monitorModesSnapshot, currentMode, requestedMode);
+	if (decision == vdd::ModeDecision::AlreadyActive)
+	{
+		response.status = vdd::protocol::Status::Ok;
+		response.applyMethod = vdd::protocol::ApplyMethod::AlreadyActive;
+		return STATUS_SUCCESS;
+	}
+
+	NTSTATUS status = STATUS_UNSUCCESSFUL;
+	if (decision == vdd::ModeDecision::UpdateTargetModes)
+	{
+		std::vector<vdd::DisplayMode> targetModes;
+		vdd::AppendUniqueMode(targetModes, requestedMode);
+		vdd::AppendUniqueMode(targetModes, vdd::DisplayMode{ 1920, 1080, 60, 1 });
+		status = UpdateTargetModesInPlace(*state, targetModes);
+		if (NT_SUCCESS(status))
+		{
+			std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+			state->targetModes = std::move(targetModes);
+			state->currentRequestedMode = requestedMode.Normalized();
+			response.status = vdd::protocol::Status::Ok;
+			response.applyMethod = vdd::protocol::ApplyMethod::TargetModesUpdated;
 		}
 		else
 		{
-			stringstream ss;
-			ss << "Failed to report monitor arrival. Status: " << Status;
-			vddlog("e", ss.str().c_str());
+			response.status = status == STATUS_NOT_SUPPORTED
+				? vdd::protocol::Status::NotSupported
+				: vdd::protocol::Status::ModeUpdateFailed;
 		}
 	}
 	else
 	{
-		stringstream ss;
-		ss << "Failed to create monitor. Status: " << Status;
-		vddlog("e", ss.str().c_str());
+		status = RecreateMonitorWithAdditionalMode(*state, requestedMode.Normalized());
+		response.status = NT_SUCCESS(status)
+			? vdd::protocol::Status::Ok
+			: vdd::protocol::Status::MonitorRecreationFailed;
+		response.applyMethod = NT_SUCCESS(status)
+			? vdd::protocol::ApplyMethod::MonitorRecreated
+			: vdd::protocol::ApplyMethod::None;
 	}
+	response.nativeStatus = status;
+	return status;
+}
+
+NTSTATUS IndirectDeviceContext::RestoreDefaultMode(
+	std::uint32_t monitorIndex,
+	vdd::protocol::Response& response)
+{
+	MonitorState* state = nullptr;
+	{
+		std::shared_lock<std::shared_mutex> lock(m_MonitorsMutex);
+		const auto iterator = m_Monitors.find(monitorIndex);
+		if (iterator != m_Monitors.end()) state = iterator->second.get();
+	}
+	if (!state)
+	{
+		response = {};
+		response.status = vdd::protocol::Status::MonitorNotFound;
+		return STATUS_NOT_FOUND;
+	}
+	std::lock_guard<std::mutex> operationLock(state->operationMutex);
+	vdd::DisplayMode defaultMode;
+	std::vector<vdd::DisplayMode> normalTargetModes;
+	{
+		std::shared_lock<std::shared_mutex> lock(state->modesMutex);
+		defaultMode = state->defaultMode;
+		normalTargetModes = state->monitorModes;
+	}
+	response = {};
+	response.monitorIndex = monitorIndex;
+	response.mode = { defaultMode.width, defaultMode.height,
+		defaultMode.refreshNumerator, defaultMode.refreshDenominator };
+	FillProtocolIdentity(*state, response);
+	const NTSTATUS status = UpdateTargetModesInPlace(*state, normalTargetModes);
+	response.nativeStatus = status;
+	if (!NT_SUCCESS(status))
+	{
+		response.status = status == STATUS_NOT_SUPPORTED
+			? vdd::protocol::Status::NotSupported
+			: vdd::protocol::Status::ModeUpdateFailed;
+		return status;
+	}
+	{
+		std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+		state->targetModes = std::move(normalTargetModes);
+		state->currentRequestedMode.reset();
+	}
+	response.status = vdd::protocol::Status::Ok;
+	response.applyMethod = vdd::protocol::ApplyMethod::TargetModesUpdated;
+	return STATUS_SUCCESS;
+}
+
+bool IndirectDeviceContext::GetCurrentMode(
+	std::uint32_t monitorIndex,
+	vdd::protocol::Response& response) const
+{
+	std::shared_lock<std::shared_mutex> monitorsLock(m_MonitorsMutex);
+	const auto iterator = m_Monitors.find(monitorIndex);
+	if (iterator == m_Monitors.end()) return false;
+	std::shared_lock<std::shared_mutex> stateLock(iterator->second->modesMutex);
+	const auto& state = *iterator->second;
+	const auto mode = state.currentCommittedMode.value_or(
+		state.currentRequestedMode.value_or(state.defaultMode));
+	response = {};
+	response.status = vdd::protocol::Status::Ok;
+	response.monitorIndex = monitorIndex;
+	response.mode = { mode.width, mode.height, mode.refreshNumerator, mode.refreshDenominator };
+	FillProtocolIdentity(state, response);
+	return true;
+}
+
+bool IndirectDeviceContext::GetSupportedModes(
+	std::uint32_t monitorIndex,
+	vdd::protocol::Response& response,
+	std::vector<vdd::DisplayMode>& modes) const
+{
+	std::shared_lock<std::shared_mutex> monitorsLock(m_MonitorsMutex);
+	const auto iterator = m_Monitors.find(monitorIndex);
+	if (iterator == m_Monitors.end()) return false;
+	std::shared_lock<std::shared_mutex> stateLock(iterator->second->modesMutex);
+	modes = iterator->second->monitorModes;
+	const auto mode = iterator->second->currentCommittedMode.value_or(iterator->second->defaultMode);
+	response = {};
+	response.status = vdd::protocol::Status::Ok;
+	response.monitorIndex = monitorIndex;
+	response.mode = { mode.width, mode.height, mode.refreshNumerator, mode.refreshDenominator };
+	FillProtocolIdentity(*iterator->second, response);
+	return true;
+}
+
+void IndirectDeviceContext::CommitMonitorMode(
+	IDDCX_MONITOR monitor,
+	const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& signalInfo)
+{
+	auto* state = FindMonitorState(monitor);
+	if (!state) return;
+	vdd::DisplayMode mode{ signalInfo.activeSize.cx, signalInfo.activeSize.cy,
+		signalInfo.vSyncFreq.Numerator, signalInfo.vSyncFreq.Denominator };
+	std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+	state->currentCommittedMode = mode.Normalized();
+}
+
+NTSTATUS IndirectDeviceContext::ReloadConfiguration()
+{
+	maincalc();
+	const auto configuredModes = ConfiguredModesSnapshot();
+	if (configuredModes.empty()) return STATUS_INVALID_PARAMETER;
+
+	std::vector<MonitorState*> states;
+	{
+		std::shared_lock<std::shared_mutex> lock(m_MonitorsMutex);
+		for (const auto& entry : m_Monitors) states.push_back(entry.second.get());
+	}
+
+	NTSTATUS finalStatus = STATUS_SUCCESS;
+	for (auto* state : states)
+	{
+		std::lock_guard<std::mutex> operationLock(state->operationMutex);
+		std::vector<vdd::DisplayMode> oldModes;
+		std::vector<vdd::DisplayMode> oldTargets;
+		std::vector<std::uint8_t> oldDescription;
+		vdd::DisplayMode oldDefault;
+		std::size_t oldConfiguredCount = 0;
+		IDDCX_MONITOR oldMonitor = nullptr;
+		{
+			std::shared_lock<std::shared_mutex> lock(state->modesMutex);
+			oldModes = state->monitorModes;
+			oldTargets = state->targetModes;
+			oldDescription = state->monitorDescription;
+			oldDefault = state->defaultMode;
+			oldConfiguredCount = state->configuredModeCount;
+			oldMonitor = state->monitorHandle;
+		}
+
+		auto newModes = configuredModes;
+		for (std::size_t index = std::min(oldConfiguredCount, oldModes.size()); index < oldModes.size(); ++index)
+		{
+			vdd::AppendUniqueMode(newModes, oldModes[index]);
+		}
+		{
+			std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+			state->monitorModes = std::move(newModes);
+			state->targetModes = state->monitorModes;
+			state->configuredModeCount = configuredModes.size();
+			state->defaultMode = configuredModes.front();
+			state->monitorDescription = MonitorDescriptionForConnector(
+				s_KnownMonitorEdid, state->connectorIndex);
+		}
+
+		if (oldMonitor)
+		{
+			StopProcessingForMonitor(oldMonitor);
+			NTSTATUS status = IddCxMonitorDeparture(oldMonitor);
+			if (NT_SUCCESS(status))
+			{
+				{
+					std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+					state->monitorHandle = nullptr;
+					state->connected = false;
+				}
+				status = CreateMonitorObject(*state);
+			}
+			if (!NT_SUCCESS(status))
+			{
+				finalStatus = status;
+				std::unique_lock<std::shared_mutex> lock(state->modesMutex);
+				state->monitorModes = std::move(oldModes);
+				state->targetModes = std::move(oldTargets);
+				state->monitorDescription = std::move(oldDescription);
+				state->defaultMode = oldDefault;
+				state->configuredModeCount = oldConfiguredCount;
+			}
+		}
+	}
+
+	for (std::uint32_t index = 0; index < numVirtualDisplays; ++index)
+	{
+		std::shared_lock<std::shared_mutex> lock(m_MonitorsMutex);
+		const bool exists = m_Monitors.find(index) != m_Monitors.end();
+		lock.unlock();
+		if (!exists) CreateMonitor(index);
+	}
+	return finalStatus;
 }
 
 void IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
@@ -3986,6 +4707,41 @@ void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor)
 
 #pragma region DDI Callbacks
 
+namespace
+{
+	NTSTATUS SnapshotModesForDescription(
+		const IDDCX_MONITOR_DESCRIPTION& description,
+		std::vector<vdd::DisplayMode>& modes,
+		std::size_t& preferredIndex)
+	{
+		return g_DriverRuntime.Invoke([&](IndirectDeviceContext& context)
+			{
+				auto* state = context.FindMonitorStateByDescription(description);
+				if (!state) return STATUS_NOT_FOUND;
+				std::shared_lock<std::shared_mutex> lock(state->modesMutex);
+				modes = state->monitorModes;
+				preferredIndex = vdd::PreferredModeIndex(
+					modes,
+					state->currentRequestedMode,
+					state->defaultMode,
+					vdd::DisplayMode{ 1920, 1080, 60, 1 });
+				return STATUS_SUCCESS;
+			});
+	}
+
+	std::vector<vdd::DisplayMode> SnapshotTargetModes(IDDCX_MONITOR monitor)
+	{
+		std::vector<vdd::DisplayMode> result;
+		auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(monitor);
+		if (!wrapper || !wrapper->pContext) return result;
+		auto* state = wrapper->pContext->FindMonitorState(monitor);
+		if (!state) return result;
+		std::shared_lock<std::shared_mutex> lock(state->modesMutex);
+		result = state->targetModes.empty() ? state->monitorModes : state->targetModes;
+		return result;
+	}
+}
+
 _Use_decl_annotations_
 NTSTATUS VirtualDisplayDriverAdapterInitFinished(IDDCX_ADAPTER AdapterObject, const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs)
 {
@@ -4013,61 +4769,49 @@ NTSTATUS VirtualDisplayDriverAdapterInitFinished(IDDCX_ADAPTER AdapterObject, co
 _Use_decl_annotations_
 NTSTATUS VirtualDisplayDriverAdapterCommitModes(IDDCX_ADAPTER AdapterObject, const IDARG_IN_COMMITMODES* pInArgs)
 {
-	UNREFERENCED_PARAMETER(AdapterObject);
-	UNREFERENCED_PARAMETER(pInArgs);
-
-	// For the sample, do nothing when modes are picked - the swap-chain is taken care of by IddCx
-
-	// ==============================
-	// TODO: In a real driver, this function would be used to reconfigure the device to commit the new modes. Loop
-	// through pInArgs->pPaths and look for IDDCX_PATH_FLAGS_ACTIVE. Any path not active is inactive (e.g. the monitor
-	// should be turned off).
-	// ==============================
-
+	auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(AdapterObject);
+	if (!wrapper || !wrapper->pContext) return STATUS_DEVICE_NOT_READY;
+	for (UINT index = 0; index < pInArgs->PathCount; ++index)
+	{
+		const auto& path = pInArgs->pPaths[index];
+		const bool active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
+		const auto& signal = path.TargetVideoSignalInfo;
+		stringstream message;
+		message << "commit path: monitor=" << path.MonitorObject
+			<< ", active=" << (active ? "true" : "false")
+			<< ", target=" << signal.activeSize.cx << "x" << signal.activeSize.cy
+			<< "@" << signal.vSyncFreq.Numerator << "/" << signal.vSyncFreq.Denominator;
+		vddlog("i", message.str().c_str());
+		if (active) wrapper->pContext->CommitMonitorMode(path.MonitorObject, signal);
+	}
 	return STATUS_SUCCESS;
 }
 _Use_decl_annotations_
 NTSTATUS VirtualDisplayDriverParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* pInArgs, IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs)
 {
-	// ==============================
-	// TODO: In a real driver, this function would be called to generate monitor modes for an EDID by parsing it. In
-	// this sample driver, we hard-code the EDID, so this function can generate known modes.
-	// ==============================
+	std::vector<vdd::DisplayMode> modes;
+	std::size_t preferredIndex = 0;
+	const NTSTATUS snapshotStatus = SnapshotModesForDescription(
+		pInArgs->MonitorDescription, modes, preferredIndex);
+	if (!NT_SUCCESS(snapshotStatus)) return snapshotStatus;
 
-	stringstream logStream;
-	logStream << "Parsing monitor description. Input buffer count: " << pInArgs->MonitorModeBufferInputCount;
-	vddlog("d", logStream.str().c_str());
-
-	RebuildKnownMonitorModesCache();
-	pOutArgs->MonitorModeBufferOutputCount = (UINT)monitorModes.size();
-
-	logStream.str("");
-	logStream << "Number of monitor modes generated: " << monitorModes.size();
-	vddlog("d", logStream.str().c_str());
-
-	if (pInArgs->MonitorModeBufferInputCount < monitorModes.size())
+	pOutArgs->MonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
+	if (pInArgs->MonitorModeBufferInputCount < modes.size())
 	{
-		logStream.str(""); 
-		logStream << "Buffer too small. Input count: " << pInArgs->MonitorModeBufferInputCount << ", Required: " << monitorModes.size();
-		vddlog("w", logStream.str().c_str());
-		// Return success if there was no buffer, since the caller was only asking for a count of modes
-		return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+		return pInArgs->MonitorModeBufferInputCount > 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
 	}
-	else
-	{
-		// Copy the known modes to the output buffer
-		for (DWORD ModeIndex = 0; ModeIndex < monitorModes.size(); ModeIndex++)
-		{
-			pInArgs->pMonitorModes[ModeIndex].Size = sizeof(IDDCX_MONITOR_MODE);
-			pInArgs->pMonitorModes[ModeIndex].Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
-			pInArgs->pMonitorModes[ModeIndex].MonitorVideoSignalInfo = s_KnownMonitorModes2[ModeIndex];
-		}
+	if (!pInArgs->pMonitorModes && !modes.empty()) return STATUS_INVALID_PARAMETER;
 
-		// Set the preferred mode as represented in the EDID
-		pOutArgs->PreferredMonitorModeIdx = 0;
-		vddlog("d", "Monitor description parsed successfully.");
-		return STATUS_SUCCESS;
+	for (std::size_t index = 0; index < modes.size(); ++index)
+	{
+		const auto mode = modes[index].Normalized();
+		pInArgs->pMonitorModes[index].Size = sizeof(IDDCX_MONITOR_MODE);
+		pInArgs->pMonitorModes[index].Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
+		pInArgs->pMonitorModes[index].MonitorVideoSignalInfo = dispinfo(
+			mode.width, mode.height, mode.refreshNumerator, mode.refreshDenominator);
 	}
+	pOutArgs->PreferredMonitorModeIdx = static_cast<UINT>(preferredIndex);
+	return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -4110,7 +4854,8 @@ void CreateTargetMode(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& Mode, UINT Width, UINT He
 	Mode.hSyncFreq.Numerator = VSyncNum * Height;
 	Mode.hSyncFreq.Denominator = VSyncDen;
 	Mode.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
-	Mode.pixelRate = VSyncNum * Width * Height / VSyncDen;
+	Mode.pixelRate = VSyncDen == 0 ? 0 :
+		static_cast<UINT64>(VSyncNum) * Width * Height / VSyncDen;
 
 	logStream.str("");
 	logStream << "Target mode configured with:"
@@ -4170,48 +4915,20 @@ void CreateTargetMode2(IDDCX_TARGET_MODE2& Mode, UINT Width, UINT Height, UINT V
 _Use_decl_annotations_
 NTSTATUS VirtualDisplayDriverMonitorQueryModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_QUERYTARGETMODES* pInArgs, IDARG_OUT_QUERYTARGETMODES* pOutArgs)////////////////////////////////////////////////////////////////////////////////
 {
-	UNREFERENCED_PARAMETER(MonitorObject);
-
-	vector<IDDCX_TARGET_MODE> TargetModes(monitorModes.size());
-
-	stringstream logStream;
-	logStream << "Creating target modes. Number of monitor modes: " << monitorModes.size();
-	vddlog("d", logStream.str().c_str());
-
-	// Create a set of modes supported for frame processing and scan-out. These are typically not based on the
-	// monitor's descriptor and instead are based on the static processing capability of the device. The OS will
-	// report the available set of modes for a given output as the intersection of monitor modes with target modes.
-
-	for (int i = 0; i < monitorModes.size(); i++) {
-		CreateTargetMode(TargetModes[i], std::get<0>(monitorModes[i]), std::get<1>(monitorModes[i]), std::get<2>(monitorModes[i]), std::get<3>(monitorModes[i]));
-
-		logStream.str("");
-		logStream << "Created target mode " << i << ": Width = " << std::get<0>(monitorModes[i])
-			<< ", Height = " << std::get<1>(monitorModes[i])
-			<< ", VSync = " << std::get<2>(monitorModes[i]);
-		vddlog("d", logStream.str().c_str());
-	}
-
-	pOutArgs->TargetModeBufferOutputCount = (UINT)TargetModes.size();
-
-	logStream.str("");
-	logStream << "Number of target modes to output: " << pOutArgs->TargetModeBufferOutputCount;
-	vddlog("d", logStream.str().c_str());
-
-	if (pInArgs->TargetModeBufferInputCount >= TargetModes.size())
+	const auto modes = SnapshotTargetModes(MonitorObject);
+	if (modes.empty()) return STATUS_NOT_FOUND;
+	std::vector<IDDCX_TARGET_MODE> targetModes(modes.size());
+	for (std::size_t index = 0; index < modes.size(); ++index)
 	{
-		logStream.str("");
-		logStream << "Copying target modes to output buffer.";
-		vddlog("d", logStream.str().c_str());
-		copy(TargetModes.begin(), TargetModes.end(), pInArgs->pTargetModes);
+		const auto mode = modes[index].Normalized();
+		CreateTargetMode(targetModes[index], mode.width, mode.height,
+			mode.refreshNumerator, mode.refreshDenominator);
 	}
-	else {
-		logStream.str("");
-		logStream << "Input buffer too small. Required: " << TargetModes.size()
-			<< ", Provided: " << pInArgs->TargetModeBufferInputCount;
-		vddlog("w", logStream.str().c_str());
-	}
-
+	pOutArgs->TargetModeBufferOutputCount = static_cast<UINT>(targetModes.size());
+	if (pInArgs->TargetModeBufferInputCount == 0) return STATUS_SUCCESS;
+	if (pInArgs->TargetModeBufferInputCount < targetModes.size()) return STATUS_BUFFER_TOO_SMALL;
+	if (!pInArgs->pTargetModes) return STATUS_INVALID_PARAMETER;
+	std::copy(targetModes.begin(), targetModes.end(), pInArgs->pTargetModes);
 	return STATUS_SUCCESS;
 }
 
@@ -4382,84 +5099,34 @@ NTSTATUS VirtualDisplayDriverEvtIddCxParseMonitorDescription2(
 	IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs
 )
 {
-	// ==============================
-	// TODO: In a real driver, this function would be called to generate monitor modes for an EDID by parsing it. In
-	// this sample driver, we hard-code the EDID, so this function can generate known modes.
-	// ==============================
+	std::vector<vdd::DisplayMode> modes;
+	std::size_t preferredIndex = 0;
+	const NTSTATUS snapshotStatus = SnapshotModesForDescription(
+		pInArgs->MonitorDescription, modes, preferredIndex);
+	if (!NT_SUCCESS(snapshotStatus)) return snapshotStatus;
 
-	stringstream logStream;
-	logStream << "Parsing monitor description:"
-		<< "\n  MonitorModeBufferInputCount: " << pInArgs->MonitorModeBufferInputCount
-		<< "\n  pMonitorModes: " << (pInArgs->pMonitorModes ? "Valid" : "Null");
-	vddlog("d", logStream.str().c_str());
-
-	logStream.str("");
-	logStream << "Monitor Modes:";
-	for (const auto& mode : monitorModes)
+	pOutArgs->MonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
+	if (pInArgs->MonitorModeBufferInputCount < modes.size())
 	{
-		logStream << "\n  Mode - Width: " << std::get<0>(mode)
-			<< ", Height: " << std::get<1>(mode)
-			<< ", RefreshRate: " << std::get<2>(mode);
+		return pInArgs->MonitorModeBufferInputCount > 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
 	}
-	vddlog("d", logStream.str().c_str());
+	if (!pInArgs->pMonitorModes && !modes.empty()) return STATUS_INVALID_PARAMETER;
 
-	RebuildKnownMonitorModesCache();
-	pOutArgs->MonitorModeBufferOutputCount = (UINT)monitorModes.size();
-
-	if (pInArgs->MonitorModeBufferInputCount < monitorModes.size())
+	for (std::size_t index = 0; index < modes.size(); ++index)
 	{
-		// Return success if there was no buffer, since the caller was only asking for a count of modes
-		return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+		const auto mode = modes[index].Normalized();
+		auto& output = pInArgs->pMonitorModes[index];
+		output.Size = sizeof(IDDCX_MONITOR_MODE2);
+		output.Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
+		output.MonitorVideoSignalInfo = dispinfo(
+			mode.width, mode.height, mode.refreshNumerator, mode.refreshDenominator);
+		if (ColourFormat == L"YCbCr444") output.BitsPerComponent.YCbCr444 = SDRCOLOUR | HDRCOLOUR;
+		else if (ColourFormat == L"YCbCr422") output.BitsPerComponent.YCbCr422 = SDRCOLOUR | HDRCOLOUR;
+		else if (ColourFormat == L"YCbCr420") output.BitsPerComponent.YCbCr420 = SDRCOLOUR | HDRCOLOUR;
+		else output.BitsPerComponent.Rgb = SDRCOLOUR | HDRCOLOUR;
 	}
-	else
-	{
-		// Copy the known modes to the output buffer
-		if (pInArgs->pMonitorModes == nullptr) {
-			vddlog("e", "pMonitorModes is null but buffer size is sufficient");
-			return STATUS_INVALID_PARAMETER;
-		}
-		
-		logStream.str(""); // Clear the stream
-		logStream << "Writing monitor modes to output buffer:";
-		for (DWORD ModeIndex = 0; ModeIndex < monitorModes.size(); ModeIndex++)
-		{
-			pInArgs->pMonitorModes[ModeIndex].Size = sizeof(IDDCX_MONITOR_MODE2);
-			pInArgs->pMonitorModes[ModeIndex].Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
-			pInArgs->pMonitorModes[ModeIndex].MonitorVideoSignalInfo = s_KnownMonitorModes2[ModeIndex];
-
-
-			if (ColourFormat == L"RGB") {
-				pInArgs->pMonitorModes[ModeIndex].BitsPerComponent.Rgb = SDRCOLOUR | HDRCOLOUR;
-				
-			}
-			else if (ColourFormat == L"YCbCr444") {
-				pInArgs->pMonitorModes[ModeIndex].BitsPerComponent.YCbCr444 = SDRCOLOUR | HDRCOLOUR;
-			}
-			else if (ColourFormat == L"YCbCr422") {
-				pInArgs->pMonitorModes[ModeIndex].BitsPerComponent.YCbCr422 = SDRCOLOUR | HDRCOLOUR;
-			}
-			else if (ColourFormat == L"YCbCr420") {
-				pInArgs->pMonitorModes[ModeIndex].BitsPerComponent.YCbCr420 = SDRCOLOUR | HDRCOLOUR;
-			}
-			else {
-				pInArgs->pMonitorModes[ModeIndex].BitsPerComponent.Rgb = SDRCOLOUR | HDRCOLOUR;  // Default to RGB
-			}
-
-
-
-			logStream << "\n  ModeIndex: " << ModeIndex
-				<< "\n    Size: " << pInArgs->pMonitorModes[ModeIndex].Size
-				<< "\n    Origin: " << pInArgs->pMonitorModes[ModeIndex].Origin
-				<< "\n    Colour Format: " << WStringToString(ColourFormat);
-		}
-
-		vddlog("d", logStream.str().c_str());
-
-		// Set the preferred mode as represented in the EDID
-		pOutArgs->PreferredMonitorModeIdx = 0;
-
-		return STATUS_SUCCESS;
-	}
+	pOutArgs->PreferredMonitorModeIdx = static_cast<UINT>(preferredIndex);
+	return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -4469,57 +5136,20 @@ NTSTATUS VirtualDisplayDriverEvtIddCxMonitorQueryTargetModes2(
 	IDARG_OUT_QUERYTARGETMODES* pOutArgs
 )
 {
-	//UNREFERENCED_PARAMETER(MonitorObject);
-	stringstream logStream;
-
-	logStream << "Querying target modes:"
-		<< "\n  MonitorObject Handle: " << static_cast<void*>(MonitorObject) 
-		<< "\n  TargetModeBufferInputCount: " << pInArgs->TargetModeBufferInputCount;
-	vddlog("d", logStream.str().c_str());
-
-	vector<IDDCX_TARGET_MODE2> TargetModes(monitorModes.size());
-
-	// Create a set of modes supported for frame processing and scan-out. These are typically not based on the
-	// monitor's descriptor and instead are based on the static processing capability of the device. The OS will
-	// report the available set of modes for a given output as the intersection of monitor modes with target modes.
-
-	logStream.str(""); // Clear the stream
-	logStream << "Creating target modes:";
-
-	for (int i = 0; i < monitorModes.size(); i++) {
-		CreateTargetMode2(TargetModes[i], std::get<0>(monitorModes[i]), std::get<1>(monitorModes[i]), std::get<2>(monitorModes[i]), std::get<3>(monitorModes[i]));
-		logStream << "\n  TargetModeIndex: " << i
-			<< "\n    Width: " << std::get<0>(monitorModes[i])
-			<< "\n    Height: " << std::get<1>(monitorModes[i])
-			<< "\n    RefreshRate: " << std::get<2>(monitorModes[i]);
-	}
-	vddlog("d", logStream.str().c_str());
-
-	pOutArgs->TargetModeBufferOutputCount = (UINT)TargetModes.size();
-
-	logStream.str("");
-	logStream << "Output target modes count: " << pOutArgs->TargetModeBufferOutputCount;
-	vddlog("d", logStream.str().c_str());
-
-	if (pInArgs->TargetModeBufferInputCount >= TargetModes.size())
+	const auto modes = SnapshotTargetModes(MonitorObject);
+	if (modes.empty()) return STATUS_NOT_FOUND;
+	std::vector<IDDCX_TARGET_MODE2> targetModes(modes.size());
+	for (std::size_t index = 0; index < modes.size(); ++index)
 	{
-		copy(TargetModes.begin(), TargetModes.end(), pInArgs->pTargetModes);
-
-		logStream.str("");
-		logStream << "Target modes copied to output buffer:";
-		for (int i = 0; i < TargetModes.size(); i++)
-		{
-			logStream << "\n  TargetModeIndex: " << i
-				<< "\n    Size: " << TargetModes[i].Size
-				<< "\n    ColourFormat: " << WStringToString(ColourFormat);
-		}
-		vddlog("d", logStream.str().c_str());
+		const auto mode = modes[index].Normalized();
+		CreateTargetMode2(targetModes[index], mode.width, mode.height,
+			mode.refreshNumerator, mode.refreshDenominator);
 	}
-	else
-	{
-		vddlog("w", "Input buffer is too small for target modes.");
-	}
-
+	pOutArgs->TargetModeBufferOutputCount = static_cast<UINT>(targetModes.size());
+	if (pInArgs->TargetModeBufferInputCount == 0) return STATUS_SUCCESS;
+	if (pInArgs->TargetModeBufferInputCount < targetModes.size()) return STATUS_BUFFER_TOO_SMALL;
+	if (!pInArgs->pTargetModes) return STATUS_INVALID_PARAMETER;
+	std::copy(targetModes.begin(), targetModes.end(), pInArgs->pTargetModes);
 	return STATUS_SUCCESS;
 }
 
@@ -4529,9 +5159,27 @@ NTSTATUS VirtualDisplayDriverEvtIddCxAdapterCommitModes2(
 	const IDARG_IN_COMMITMODES2* pInArgs
 )
 {
-	UNREFERENCED_PARAMETER(AdapterObject);
-	UNREFERENCED_PARAMETER(pInArgs);
-
+	auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(AdapterObject);
+	if (!wrapper || !wrapper->pContext) return STATUS_DEVICE_NOT_READY;
+	for (UINT index = 0; index < pInArgs->PathCount; ++index)
+	{
+		const auto& path = pInArgs->pPaths[index];
+		const bool active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
+		const auto& signal = path.TargetVideoSignalInfo;
+		stringstream message;
+		message << "commit path: monitor=" << path.MonitorObject
+			<< ", active=" << (active ? "true" : "false")
+			<< ", target=" << signal.activeSize.cx << "x" << signal.activeSize.cy
+			<< "@" << signal.vSyncFreq.Numerator << "/" << signal.vSyncFreq.Denominator
+			<< ", colorSpace=" << static_cast<unsigned int>(path.WireFormatInfo.ColorSpace)
+			<< ", bpc(rgb/444/422/420)="
+			<< static_cast<unsigned int>(path.WireFormatInfo.BitsPerComponent.Rgb) << "/"
+			<< static_cast<unsigned int>(path.WireFormatInfo.BitsPerComponent.YCbCr444) << "/"
+			<< static_cast<unsigned int>(path.WireFormatInfo.BitsPerComponent.YCbCr422) << "/"
+			<< static_cast<unsigned int>(path.WireFormatInfo.BitsPerComponent.YCbCr420);
+		vddlog("i", message.str().c_str());
+		if (active) wrapper->pContext->CommitMonitorMode(path.MonitorObject, signal);
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -4752,8 +5400,8 @@ NTSTATUS PerformanceMonitor()
 	
 	// Test mode generation with current configuration
 	vector<tuple<DWORD, DWORD, DWORD, DWORD>> testModes;
-	// Use the global monitorModes for performance testing
-	for (const auto& mode : monitorModes) {
+	// Use an immutable snapshot of the configured modes for performance testing.
+	for (const auto& mode : LegacyConfiguredModesSnapshot()) {
 		testModes.push_back(make_tuple(get<0>(mode), get<1>(mode), get<2>(mode), get<3>(mode)));
 	}
 	
@@ -4888,7 +5536,7 @@ NTSTATUS RunComprehensiveDiagnostics()
 	logStream << "Resource Usage:"
 		<< "\n  HDR Metadata Store: " << hdrStoreSize << " entries"
 		<< "\n  Gamma Ramp Store: " << gammaStoreSize << " entries"
-		<< "\n  Known Monitor Modes: " << s_KnownMonitorModes2.size() << " modes";
+		<< "\n  Known Monitor Modes: " << ConfiguredModesSnapshot().size() << " modes";
 	vddlog("d", logStream.str().c_str());
 
 	// Final diagnostic summary
