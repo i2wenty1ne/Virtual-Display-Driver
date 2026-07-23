@@ -4199,7 +4199,8 @@ MonitorState* IndirectDeviceContext::FindMonitorStateByDescription(
 		std::shared_lock<std::shared_mutex> stateLock(entry.second->modesMutex);
 		const auto& candidate = entry.second->monitorDescription;
 		if (candidate.size() == description.DataSize &&
-			std::equal(candidate.begin(), candidate.end(), description.pData))
+			std::equal(candidate.begin(), candidate.end(),
+				static_cast<const std::uint8_t*>(description.pData)))
 		{
 			return entry.second.get();
 		}

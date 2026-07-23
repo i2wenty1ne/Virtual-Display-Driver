@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <setupapi.h>
+#include <initguid.h>
 #include <devpkey.h>
 
 #include <DisplayMode.h>
